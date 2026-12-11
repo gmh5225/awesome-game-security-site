@@ -1,8 +1,6 @@
-import { readFile, writeFile, rename, mkdir, mkdtemp, lstat, rm } from 'node:fs/promises';
+import { readFile, writeFile, lstat } from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { withDataLifecycle, type DataJob } from './data-lifecycle';
 import { LOCALES, type Catalog, type Resource } from '../src/lib/types';
 import { buildCatalog, canEnrichResource, parseReadme, validateCatalog } from './catalog-core';
 import { DEFAULT_WIKI_LIMITS, syncWiki } from './wiki-sync';
@@ -12,13 +10,12 @@ const REPOSITORY = 'gmh5225/awesome-game-security';
 const output = path.resolve('src/data/catalog.json');
 const args = process.argv.slice(2);
 const option = (name: string) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
-const exec = promisify(execFile);
 
-async function fetchBytes(url: string, limit: number, accept?: string): Promise<Uint8Array> {
+async function fetchBytes(url: string, limit: number, signal: AbortSignal, accept?: string): Promise<Uint8Array> {
   const headers: Record<string, string> = { 'User-Agent': 'GameSecurityAtlas-CatalogSync/1.0' };
   if (accept) headers.Accept = accept;
   if (new URL(url).hostname === 'api.github.com' && process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(90_000), redirect: 'error' });
+  const response = await fetch(url, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]), redirect: 'error' });
   if (!response.ok) throw new Error(`Source fetch failed (${response.status}): ${new URL(url).hostname}`);
   if (Number(response.headers.get('content-length')) > limit) throw new Error('Source exceeds download limit.');
   const reader = response.body?.getReader();
@@ -38,7 +35,7 @@ async function fetchBytes(url: string, limit: number, accept?: string): Promise<
   return bytes;
 }
 
-async function enrichDescriptions(resources: Resource[], commit: string): Promise<number> {
+async function enrichDescriptions(resources: Resource[], commit: string, job: DataJob): Promise<number> {
   const repositoryResources = new Map<string, Resource[]>();
   for (const resource of resources) {
     if (!canEnrichResource(resource)) continue;
@@ -50,12 +47,12 @@ async function enrichDescriptions(resources: Resource[], commit: string): Promis
   }
   // The source includes a very large archive/ tree. A partial clone transfers tree
   // metadata first, then only the exact selected description blobs in one checkout.
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'ags-catalog-source-'));
-  const git = async (...command: string[]) => exec('git', ['-c', 'core.hooksPath=/dev/null', ...command], {
+  const directory = await job.directoryFor('descriptions');
+  const git = async (...command: string[]) => job.execFile('git', ['-c', 'core.hooksPath=/dev/null', ...command], {
     cwd: directory, timeout: 180_000, maxBuffer: 8 * 1024 * 1024,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
   });
-  try {
+  {
     await git('init', '--quiet');
     await git('remote', 'add', 'origin', `https://github.com/${REPOSITORY}.git`);
     await git('config', 'remote.origin.promisor', 'true');
@@ -88,31 +85,29 @@ async function enrichDescriptions(resources: Resource[], commit: string): Promis
       }
     }
     return count;
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  } // The lifecycle owner reclaims this checkout only after its readers exit.
 }
 
-async function main() {
+async function main(job: DataJob) {
   let previous: Catalog | undefined;
   try { const loaded: unknown = JSON.parse(await readFile(output, 'utf8')); validateCatalog(loaded); previous = loaded; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   let commit = option('--commit');
   if (!commit) {
-    const metadata = JSON.parse(new TextDecoder().decode(await fetchBytes(`https://api.github.com/repos/${REPOSITORY}/git/ref/heads/main`, 128 * 1024, 'application/vnd.github+json'))) as { object: { sha: string } };
+    const metadata = JSON.parse(new TextDecoder().decode(await fetchBytes(`https://api.github.com/repos/${REPOSITORY}/git/ref/heads/main`, 128 * 1024, job.signal, 'application/vnd.github+json'))) as { object: { sha: string } };
     commit = metadata.object?.sha;
   }
   if (!/^[a-f0-9]{40}$/.test(commit || '')) throw new Error('Expected a full pinned Git commit SHA.');
   console.log(`Syncing pinned source ${commit}.`);
   const observedAt = new Date().toISOString();
   const localReadme = option('--readme');
-  const markdown = localReadme ? await readFile(localReadme, 'utf8') : new TextDecoder().decode(await fetchBytes(`https://raw.githubusercontent.com/${REPOSITORY}/${commit}/README.md`, 4 * 1024 * 1024));
+  const markdown = localReadme ? await readFile(localReadme, 'utf8') : new TextDecoder().decode(await fetchBytes(`https://raw.githubusercontent.com/${REPOSITORY}/${commit}/README.md`, 4 * 1024 * 1024, job.signal));
   const parsed = parseReadme(markdown, observedAt);
   if (parsed.resources.length < 100 || parsed.sourceEntryCount < 1000) throw new Error('Source appears truncated or its format changed; snapshot preserved.');
   if (previous && parsed.resources.length < previous.resources.length * 0.8 && !args.includes('--allow-large-removal')) throw new Error('More than 20% of resources disappeared; review upstream before using --allow-large-removal.');
   if (!args.includes('--no-descriptions')) {
     console.log('Importing selected multilingual descriptions with a partial Git checkout.');
-    const summaryCount = await enrichDescriptions(parsed.resources, commit);
+    const summaryCount = await enrichDescriptions(parsed.resources, commit, job);
     if (summaryCount < 100) throw new Error('Multilingual description import appears incomplete; snapshot preserved.');
     console.log(`Imported ${summaryCount} upstream localized descriptions.`);
   } else if (previous) {
@@ -132,17 +127,15 @@ async function main() {
     };
     catalog.wiki = await syncWiki(catalog.resources, commit, observedAt, previous?.wiki, {
       cacheDirectory: process.env.WIKI_CACHE_DIR,
+      signal: job.signal,
       allowLargeRemoval: args.includes('--allow-large-removal'),
       limits: { ...DEFAULT_WIKI_LIMITS, documentBytes: boundedBytes('WIKI_MAX_DOCUMENT_BYTES', DEFAULT_WIKI_LIMITS.documentBytes, 16 * 1024 * 1024), totalBytes: boundedBytes('WIKI_MAX_TEXT_BYTES', DEFAULT_WIKI_LIMITS.totalBytes, 128 * 1024 * 1024) },
     });
   }
   if (catalog.wiki) validateWikiSnapshot(catalog.wiki, catalog.resources, commit);
   validateCatalog(catalog);
-  await mkdir(path.dirname(output), { recursive: true });
-  const temporary = `${output}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(catalog, null, 2)}\n`);
-  await rename(temporary, output);
+  await job.writeAtomic(output, `${JSON.stringify(catalog, null, 2)}\n`);
   console.log(`Saved ${catalog.resources.length} resources from ${catalog.sourceEntryCount} source entries at ${commit}. ${previous ? 'Observation history preserved.' : 'Initial observation baseline; update feed starts empty.'}`);
 }
 
-main().catch(error => { console.error(`Catalog sync failed: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; });
+withDataLifecycle(path.resolve('node_modules/.cache/ags-data-lifecycle'), main).catch(error => { console.error(`Catalog sync failed: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; });

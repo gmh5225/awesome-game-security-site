@@ -2,7 +2,8 @@ import { lookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
-import { readFile, writeFile, rename } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { withDataLifecycle, type DataJob } from './data-lifecycle';
 import path from 'node:path';
 import type { Resource } from '../src/lib/types';
 import { validateCatalog } from './catalog-core';
@@ -62,10 +63,10 @@ async function requestOnce(url: URL, method: 'HEAD' | 'GET', signal: AbortSignal
   });
 }
 
-export async function checkLink(raw: string): Promise<Resource['linkStatus']> {
+export async function checkLink(raw: string, cancellation?: AbortSignal): Promise<Resource['linkStatus']> {
   try {
     let url = validateLinkUrl(raw);
-    const signal = AbortSignal.timeout(25_000);
+    const signal = AbortSignal.any([AbortSignal.timeout(25_000), ...(cancellation ? [cancellation] : [])]);
     for (let redirects = 0; redirects <= 5; redirects++) {
       let response = await requestOnce(url, 'HEAD', signal);
       if ([405, 501].includes(response.status)) response = await requestOnce(url, 'GET', signal);
@@ -82,7 +83,7 @@ export async function checkLink(raw: string): Promise<Resource['linkStatus']> {
   } catch { return 'unknown'; }
 }
 
-async function main() {
+async function main(job: DataJob) {
   const args = process.argv.slice(2);
   const value = (name: string, fallback: number) => {
     const index = args.indexOf(name);
@@ -100,16 +101,15 @@ async function main() {
   let index = 0;
   await Promise.all(Array.from({ length: concurrency }, async () => {
     while (index < selected.length) {
+      job.signal.throwIfAborted();
       const resource = selected[index++];
-      resource.linkStatus = await checkLink(resource.url);
+      resource.linkStatus = await checkLink(resource.url, job.signal);
       resource.lastCheckedAt = new Date().toISOString();
     }
   }));
-  const temporary = `${filename}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(catalog, null, 2)}\n`);
-  await rename(temporary, filename);
+  await job.writeAtomic(filename, `${JSON.stringify(catalog, null, 2)}\n`);
   const counts = selected.reduce<Record<string, number>>((result, resource) => ({ ...result, [resource.linkStatus]: (result[resource.linkStatus] || 0) + 1 }), {});
   console.log(`Checked ${selected.length} links: ${JSON.stringify(counts)}. Unknown means the check was inconclusive; a link response does not establish project maintenance.`);
 }
 
-if (import.meta.main) main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
+if (import.meta.main) withDataLifecycle(path.resolve('node_modules/.cache/ags-data-lifecycle'), main).catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });

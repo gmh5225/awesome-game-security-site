@@ -1,4 +1,5 @@
-import { readFile, writeFile, rename } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { withDataLifecycle, type DataJob } from './data-lifecycle';
 import path from 'node:path';
 import type { Resource } from '../src/lib/types';
 import { validateCatalog } from './catalog-core';
@@ -69,11 +70,11 @@ async function boundedJson(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-export async function checkGithubMetadata(repository: string, options: { token?: string; fetcher?: MetadataFetcher } = {}): Promise<MetadataResult> {
+export async function checkGithubMetadata(repository: string, options: { token?: string; fetcher?: MetadataFetcher; signal?: AbortSignal } = {}): Promise<MetadataResult> {
   if (githubRepository(`https://github.com/${repository}`) !== repository) return { status: 'unknown' };
   let endpoint = `https://api.github.com/repos/${repository}`;
   const fetcher = options.fetcher || fetch;
-  const signal = AbortSignal.timeout(12_000);
+  const signal = AbortSignal.any([AbortSignal.timeout(12_000), ...(options.signal ? [options.signal] : [])]);
   try {
     for (let redirects = 0; redirects <= 2; redirects++) {
       if (!allowedMetadataEndpoint(endpoint)) return { status: 'unknown' };
@@ -130,7 +131,7 @@ export function metadataRotation(resources: Resource[], limit: number): { reposi
     .slice(0, Math.max(0, Math.min(100, Math.floor(limit))));
 }
 
-async function main() {
+async function main(job: DataJob) {
   const args = process.argv.slice(2);
   const number = (name: string, fallback: number, maximum: number) => {
     const index = args.indexOf(name);
@@ -149,8 +150,9 @@ async function main() {
   const counts: Record<MetadataStatus, number> = { ok: 0, unavailable: 0, restricted: 0, unknown: 0 };
   await Promise.all(Array.from({ length: concurrency }, async () => {
     while (!stopped && index < selected.length) {
+      job.signal.throwIfAborted();
       const group = selected[index++];
-      const result = await checkGithubMetadata(group.repository, { token: process.env.GITHUB_TOKEN });
+      const result = await checkGithubMetadata(group.repository, { token: process.env.GITHUB_TOKEN, signal: job.signal });
       const checkedAt = new Date().toISOString();
       for (const resource of group.resources) applyMetadata(resource, result, checkedAt);
       counts[result.status]++;
@@ -158,10 +160,8 @@ async function main() {
     }
   }));
   validateCatalog(catalog);
-  const temporary = `${filename}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(catalog, null, 2)}\n`);
-  await rename(temporary, filename);
+  await job.writeAtomic(filename, `${JSON.stringify(catalog, null, 2)}\n`);
   console.log(`GitHub metadata checks: ${JSON.stringify(counts)}.${stopped ? ' Stopped early after API restriction.' : ''} Nonarchived status does not establish recent maintenance; repository push dates are upstream evidence.`);
 }
 
-if (import.meta.main) main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
+if (import.meta.main) withDataLifecycle(path.resolve('node_modules/.cache/ags-data-lifecycle'), main).catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });

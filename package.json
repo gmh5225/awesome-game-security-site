@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "bun scripts/dev-lifecycle.ts",
     "build": "next build",
     "start": "next start",
     "lint": "eslint src scripts tests --ext .ts,.tsx --max-warnings 0",
